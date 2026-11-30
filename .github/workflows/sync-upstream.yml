@@ -1,0 +1,80 @@
+name: Sync Upstream Dev & Deploy
+
+on:
+  schedule:
+    # Check upstream Mahinsa-Wattegedara/exam-script-evaluator (Dev) every 15 minutes
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Force Vercel production deploy even if already synced"
+        type: boolean
+        default: true
+
+concurrency:
+  group: sync-upstream-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout personal main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Fetch and sync upstream Dev
+        id: sync
+        env:
+          UPSTREAM_READ_TOKEN: ${{ secrets.UPSTREAM_READ_TOKEN }}
+        run: |
+          if [ -n "$UPSTREAM_READ_TOKEN" ]; then
+            UPSTREAM_URL="https://x-access-token:${UPSTREAM_READ_TOKEN}@github.com/Mahinsa-Wattegedara/exam-script-evaluator.git"
+          else
+            UPSTREAM_URL="https://github.com/Mahinsa-Wattegedara/exam-script-evaluator.git"
+          fi
+
+          git fetch "$UPSTREAM_URL" Dev
+
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "Already up to date with upstream Dev ($(git rev-parse --short FETCH_HEAD))."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "New upstream commits detected ($(git rev-parse --short FETCH_HEAD)). Syncing..."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Keep personal/Dev mirrored with upstream Dev
+          git push origin FETCH_HEAD:refs/heads/Dev
+
+          # Merge upstream Dev into personal/main while keeping this personal-only workflow
+          git merge --no-edit -X theirs FETCH_HEAD -m "chore(sync): merge upstream Dev ($(git rev-parse --short FETCH_HEAD)) into personal main"
+          git push origin HEAD:main
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js for Vercel CLI
+        if: steps.sync.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_deploy)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Deploy production frontend to Vercel (official CLI)
+        if: steps.sync.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_deploy)
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "::notice::Skipping Vercel CLI deploy because VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID secrets are not configured yet."
+            exit 0
+          fi
+          npx vercel@latest deploy --prod --yes --token="$VERCEL_TOKEN"
